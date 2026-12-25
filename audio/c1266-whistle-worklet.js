@@ -404,6 +404,27 @@ export class WhistleSynthCore {
     this.fsInt = this.sampleRate * this.oversample;
     this.dtInt = 1.0 / this.fsInt;
     const fs = this.fsInt;
+    const dt = this.dtInt;
+
+    // Precomputed dt-invariant 1-pole time constants (IEEE-754 bit-exact, avoids millions of per-sample Math.exp calls)
+    this.aLeverOpen = 1.0 - Math.exp(-dt / 0.016);
+    this.aLeverClose = 1.0 - Math.exp(-dt / 0.024);
+    this.aPuffAtk = 1.0 - Math.exp(-dt / 0.010);
+    this.aPuffRel = 1.0 - Math.exp(-dt / 0.095);
+    this.aCondCool = 1.0 - Math.exp(-dt / 5.5);
+    this.aFreqSmooth = 1.0 - Math.exp(-dt / 0.016);
+    this.aTau = 1.0 - Math.exp(-dt / 0.0025);
+    this.aOnsetAtk = 1.0 - Math.exp(-dt / 0.022);
+    this.aOnsetRel = 1.0 - Math.exp(-dt / 0.052);
+    this.aGasCoolFast = 1.0 - Math.exp(-dt / 0.30);
+    this.aGasCoolSlow = 1.0 - Math.exp(-dt / 0.80);
+    this.aWallRise = 1.0 - Math.exp(-dt / 1.45);
+    this.aOverAtk = 1.0 - Math.exp(-dt / 0.160);
+    this.aOverRel = 1.0 - Math.exp(-dt / 0.420);
+    this.aRAtk = 1.0 - Math.exp(-dt / 0.016);
+    this.aRRel = 1.0 - Math.exp(-dt / 0.090);
+    this.radFsScale = fs / 96000.0;
+    this.negTwoPiOverFs = (-2.0 * Math.PI) / fs;
 
     this.dcR = Math.exp((-2.0 * Math.PI * 28.0) / fs);
     this.mixDcR = Math.exp((-2.0 * Math.PI * 24.0) / fs);
@@ -443,6 +464,7 @@ export class WhistleSynthCore {
       ch.shell1.c = makeBiquadCoeffs('bandpass', fS1, 3.0, 0.0, fs);
       ch.shell2.c = makeBiquadCoeffs('bandpass', fS2, 3.4, 0.0, fs);
       ch.lpBoreA = Math.exp((-2.0 * Math.PI * ch.fcBoreFixed) / fs);
+      ch.aWallCool = 1.0 - Math.exp(-dt / ch.tauPurgeCool);
     }
 
     this.hpSub1.c = makeBiquadCoeffs('highpass', 346.0, 0.76, 0.0, fs);
@@ -619,8 +641,8 @@ export class WhistleSynthCore {
     const fs = this.fsInt;
 
     // 1. Mechanical pull-rod linkage & non-linear poppet valve Cv(x)
-    const tauLever = this.leverTarget > this.leverSmooth ? 0.016 : 0.024;
-    this.leverSmooth += (this.leverTarget - this.leverSmooth) * (1.0 - Math.exp(-dt / tauLever));
+    const aLever = this.leverTarget > this.leverSmooth ? this.aLeverOpen : this.aLeverClose;
+    this.leverSmooth += (this.leverTarget - this.leverSmooth) * aLever;
     const cv = computePoppetCv(this.leverSmooth);
 
     // 2. 0D Steam Bowl Accumulation & Drain Dynamics P_bowl(t)
@@ -635,8 +657,8 @@ export class WhistleSynthCore {
     // Initial valve-crack steam expansion puff ("シュボッ / フフォォー")
     const dpRate = Math.max(0.0, (this.bowlKpaG - this.prevBowlKpaG) / (dt * 9500.0));
     const puffTarget = clamp(dpRate * (0.55 + 0.65 * this.condensateWet), 0.0, 1.35);
-    const tauPuff = puffTarget > this.crackPuffEnv ? 0.010 : 0.095;
-    this.crackPuffEnv += (puffTarget - this.crackPuffEnv) * (1.0 - Math.exp(-dt / tauPuff));
+    const aPuff = puffTarget > this.crackPuffEnv ? this.aPuffAtk : this.aPuffRel;
+    this.crackPuffEnv += (puffTarget - this.crackPuffEnv) * aPuff;
 
     this.plenumP = P_ATM + this.bowlKpaG * 1000.0;
     const pNormRaw = this.bowlKpaG / (0.88 * P_BOILER_REF_KPA_G);
@@ -648,7 +670,7 @@ export class WhistleSynthCore {
       const purgeRate = (0.75 + 2.1 * pNormRaw) / 0.28;
       this.condensateWet += (0.0 - this.condensateWet) * (1.0 - Math.exp(-dt * purgeRate));
     } else {
-      this.condensateWet += (0.85 - this.condensateWet) * (1.0 - Math.exp(-dt / 5.5));
+      this.condensateWet += (0.85 - this.condensateWet) * this.aCondCool;
     }
 
     const white0 = this._nextRand();
@@ -674,7 +696,7 @@ export class WhistleSynthCore {
       (1.0 + 0.04 * sputterActive * sputterOsc);
     this.massFlowOut = 0.245 * boilerScale * Math.pow(clamp(pNormRaw, 0.0, 1.25), 0.82);
 
-    // 360-degree annular steam-slot Strouhal whoosh + warm steam-plume roar (grows with mass flow & throbs gently with bowl acoustic pressure!)
+    // 360-degree annular steam-slot Strouhal whoosh + warm steam-plume roar
     const slotNoiseRaw = this._nextRand();
     const slotPlumeLow = this._runBiquad(this.slotJetLow, slotNoiseRaw);
     const slotWhooshHi = this._runBiquad(
@@ -683,8 +705,10 @@ export class WhistleSynthCore {
         0.54 * this._runBiquad(this.slotJetBp2, slotNoiseRaw)
     );
     const bowlPhaseThrob = clamp(1.0 + this.bowlAcFeedback * 16.0, 0.65, 1.42);
-    const plumeRoarAmp = 0.016 * Math.pow(clamp(pNormCoupled, 0.0, 1.2), 0.70) + 0.128 * Math.pow(clamp(pNormCoupled, 0.0, 1.2), 1.85);
-    const whooshHiAmp = 0.012 * Math.pow(clamp(pNormCoupled, 0.0, 1.2), 0.68) + 0.016 * Math.pow(clamp(pNormCoupled, 0.0, 1.2), 1.85);
+    const pCoupled12 = clamp(pNormCoupled, 0.0, 1.2);
+    const pCoupled185 = pCoupled12 > 0.0 ? Math.pow(pCoupled12, 1.85) : 0.0;
+    const plumeRoarAmp = 0.016 * (pCoupled12 > 0.0 ? Math.pow(pCoupled12, 0.70) : 0.0) + 0.128 * pCoupled185;
+    const whooshHiAmp = 0.012 * (pCoupled12 > 0.0 ? Math.pow(pCoupled12, 0.68) : 0.0) + 0.016 * pCoupled185;
     const annularSteamRush =
       this.turbulenceGain *
       sputterMod *
@@ -700,6 +724,24 @@ export class WhistleSynthCore {
       }
     }
 
+    // Chamber-invariant bowl scalars hoisted out of the 5-chamber loop (100% IEEE-754 bit-exact)
+    const yEq = pNormRaw > 0.20 ? Math.pow(clamp((pNormRaw - 0.20) / 0.72, 0.0, 1.0), 1.20) : 0.0;
+    const purgeDenom = 0.36 + 0.78 * Math.min(1.2, pNormRaw);
+    const aGasCool = pNormRaw < 0.22 ? this.aGasCoolFast : this.aGasCoolSlow;
+    const pClamped = clamp(pNormCoupled, 0.0, 1.15);
+    const pClampedPow075 = pClamped > 0.0 ? Math.pow(pClamped, 0.75) : 0.0;
+    const turbAmt = this.turbulenceGain;
+    const highBendFrac = smoothstep01((pNormCoupled - 0.96) / 0.14);
+    const highBloom = smoothstep01((pNormCoupled - 0.50) / 0.42);
+    const hb108 = highBloom > 0.0 ? Math.pow(highBloom, 1.08) : 0.0;
+    const hb110 = highBloom > 0.0 ? Math.pow(highBloom, 1.10) : 0.0;
+    const hb112 = highBloom > 0.0 ? Math.pow(highBloom, 1.12) : 0.0;
+    const hb115 = highBloom > 0.0 ? Math.pow(highBloom, 1.15) : 0.0;
+    const hb120 = highBloom > 0.0 ? Math.pow(highBloom, 1.20) : 0.0;
+    const flowBreathEnv = pNormCoupled > 0.0 ? Math.pow(clamp(pNormCoupled / 0.18, 0.0, 1.50), 0.70) : 0.0;
+    const jetSpeedFactor = clamp(1.05 - 0.12 * pClamped, 0.89, 1.11);
+    const slopeComp = 1.18 - 0.16 * highBloom;
+
     // 3. Per-Chamber Coupled Closed-Pipe Waveguides (Pure Singing Cast-Bronze Bells + Steam Column)
     let mix = anySolo ? 0.0 : annularSteamRush;
     let bowlPressureSum = 0.0;
@@ -714,39 +756,34 @@ export class WhistleSynthCore {
         1.0
       );
       const onsetTarget = smoothstep01(onsetRaw);
-      const tauOnset = onsetTarget > ch.onsetSmooth ? 0.022 : 0.052;
-      ch.onsetSmooth += (onsetTarget - ch.onsetSmooth) * (1.0 - Math.exp(-dt / tauOnset));
+      const aOnset = onsetTarget > ch.onsetSmooth ? this.aOnsetAtk : this.aOnsetRel;
+      ch.onsetSmooth += (onsetTarget - ch.onsetSmooth) * aOnset;
       const onsetEnv = ch.onsetSmooth;
 
       const grazingInstability = 4.0 * onsetEnv * (1.0 - onsetEnv);
 
       // Air-to-steam gas displacement (yGas) + cast-bronze wall warming (yWall)
-      let yEq = 0.0;
-      if (pNormRaw > 0.20) {
-        yEq = Math.pow(clamp((pNormRaw - 0.20) / 0.72, 0.0, 1.0), 1.20);
-      }
       const isGasPurging = yEq >= ch.yGas;
-      const tauGas = isGasPurging
-        ? ch.tauPurgeRise / (0.36 + 0.78 * Math.min(1.2, pNormRaw))
-        : (pNormRaw < 0.22 ? 0.30 : 0.80);
-      ch.yGas += (yEq - ch.yGas) * (1.0 - Math.exp(-dt / Math.max(0.06, tauGas)));
+      const aGas = isGasPurging
+        ? 1.0 - Math.exp(-dt / Math.max(0.06, ch.tauPurgeRise / purgeDenom))
+        : aGasCool;
+      ch.yGas += (yEq - ch.yGas) * aGas;
       ch.yGas = clamp(ch.yGas, 0.0, 1.0);
 
-      const tauWall = yEq >= ch.yWall ? 1.45 : ch.tauPurgeCool;
-      ch.yWall += (yEq - ch.yWall) * (1.0 - Math.exp(-dt / tauWall));
+      const aWall = yEq >= ch.yWall ? this.aWallRise : ch.aWallCool;
+      ch.yWall += (yEq - ch.yWall) * aWall;
       ch.yWall = clamp(ch.yWall, 0.0, 1.0);
 
       ch.ySteam = clamp(0.86 * ch.yGas + 0.14 * ch.yWall, 0.0, 1.0);
 
       const lowBendFrac =
         1.0 - smoothstep01((pNormCoupled - ch.pOnset) / Math.max(0.15, 0.50 - ch.pOnset));
-      const highBendFrac = smoothstep01((pNormCoupled - 0.96) / 0.14);
       const bendCents = ch.bendLowCents * lowBendFrac + ch.bendHighCents * highBendFrac;
       const bendRatio = Math.pow(2.0, bendCents / 1200.0);
 
       const fBaseThermal = ch.fNominal + (ch.fSteamFull - ch.fNominal) * ch.ySteam;
       const fTarget = fBaseThermal * bendRatio;
-      ch.fSmooth += (fTarget - ch.fSmooth) * (1.0 - Math.exp(-dt / 0.016));
+      ch.fSmooth += (fTarget - ch.fSmooth) * this.aFreqSmooth;
 
       // Smooth slow convective boiler-steam drift (ZERO 30-760 Hz kazoo/ring-mod gargle!)
       const chRand = this._nextRand();
@@ -758,8 +795,6 @@ export class WhistleSynthCore {
       ch.boilChSlow += (ch.boilChFast - ch.boilChSlow) * this.aBoilChSlow;
       const boilCh = clamp((ch.boilChFast - ch.boilChSlow) * this.boilChScale, -1.4, 1.4);
 
-      const pClamped = clamp(pNormCoupled, 0.0, 1.15);
-      const turbAmt = this.turbulenceGain;
       // Gentle, natural convective pitch breath (+-2.5 to +-5.5 cents slow organic drift per bell — solid singing tone!)
       const fmEddy = (0.0014 + 0.0016 * pClamped + 0.0028 * grazingInstability) * turbAmt;
       const fmBoil = (0.0005 + 0.0009 * pClamped) * turbAmt;
@@ -773,15 +808,13 @@ export class WhistleSynthCore {
       const overTarget = isOverblow
         ? smoothstep01((pNormCoupled - 0.66) / 0.20) * smoothstep01((ch.ySteam - 0.32) / 0.38)
         : 0.0;
-      const tauOver = overTarget > ch.overblowBlend ? 0.160 : 0.420;
-      ch.overblowBlend += (overTarget - ch.overblowBlend) * (1.0 - Math.exp(-dt / tauOver));
+      const aOver = overTarget > ch.overblowBlend ? this.aOverAtk : this.aOverRel;
+      ch.overblowBlend += (overTarget - ch.overblowBlend) * aOver;
 
       // Smooth convective pressure-gust breathing on Ch3 3f (never rough audio-rate gargle!)
       const overblowGust =
         ch.overblowBlend *
         clamp(0.88 + turbAmt * (0.22 * eddy + 0.14 * boilCh), 0.52, 1.22);
-
-      const highBloom = smoothstep01((pNormCoupled - 0.50) / 0.42);
 
       const lpA = ch.lpBoreA;
       const fPhaseRef = fMod * (1.0 + 1.984 * ch.overblowBlend);
@@ -789,8 +822,8 @@ export class WhistleSynthCore {
       const dBore = fs / (2.0 * fMod) - phaseDel;
 
       const rTarget = 0.844 + 0.072 * onsetEnv;
-      const tauR = rTarget > ch.rBoreSmooth ? 0.016 : 0.090;
-      ch.rBoreSmooth += (rTarget - ch.rBoreSmooth) * (1.0 - Math.exp(-dt / tauR));
+      const aR = rTarget > ch.rBoreSmooth ? this.aRAtk : this.aRRel;
+      ch.rBoreSmooth += (rTarget - ch.rBoreSmooth) * aR;
 
       const boreDelayed = readLagrange3(ch.boreBuf, w, dBore);
       ch.lpState = flushDenormal((1.0 - lpA) * boreDelayed + lpA * ch.lpState);
@@ -801,16 +834,14 @@ export class WhistleSynthCore {
 
       const halfT1 = fs / (2.0 * fMod);
       const halfT3 = fs / (2.0 * fMod * 2.984);
-      const jetSpeedFactor = clamp(1.05 - 0.12 * pClamped, 0.89, 1.11);
       const transitJitter1 = 1.0 + turbAmt * (0.025 * grazingInstability * eddy + 0.008 * pClamped * boilCh);
       const transitJitter3 = 1.0 + turbAmt * (0.016 * eddy + 0.012 * pClamped * boilCh);
 
       const tau1Target = clamp(halfT1 * jetSpeedFactor * transitJitter1, halfT1 * 0.82, halfT1 * 1.20);
       const tau3Target = clamp(halfT3 * (0.98 + 0.02 * jetSpeedFactor) * transitJitter3, halfT3 * 0.80, halfT3 * 1.22);
 
-      const aTau = 1.0 - Math.exp(-dt / 0.0025);
-      ch.tau1Smooth += (tau1Target - ch.tau1Smooth) * aTau;
-      ch.tau3Smooth += (tau3Target - ch.tau3Smooth) * aTau;
+      ch.tau1Smooth += (tau1Target - ch.tau1Smooth) * this.aTau;
+      ch.tau3Smooth += (tau3Target - ch.tau3Smooth) * this.aTau;
 
       const vJet1 = readLagrange3(ch.jetBuf, w, ch.tau1Smooth);
       const vJet3a = readLagrange3(ch.jetBuf, w, ch.tau3Smooth);
@@ -842,7 +873,6 @@ export class WhistleSynthCore {
 
       const pipeFormantBreath = (0.88 * ch.formantZ1 + 0.26 * ch.formant3Z1) * ch.breathGain;
 
-      const flowBreathEnv = Math.pow(clamp(pNormCoupled / 0.18, 0.0, 1.50), 0.70);
       const unlockedFraction = Math.max(0.04, 1.0 - 0.68 * onsetEnv - 0.28 * highBloom) + 0.62 * grazingInstability;
       const phaseGate = clamp(
         0.26 + 1.45 * Math.max(0.0, ch.lpState * 2.5) + 0.75 * Math.abs(uMouth * 2.0),
@@ -876,14 +906,14 @@ export class WhistleSynthCore {
         0.68,
         1.34
       );
-      const mode2Weight = ch.mode2Drive * Math.pow(highBloom, 1.15) * mode2Flutter;
+      const mode2Weight = ch.mode2Drive * hb115 * mode2Flutter;
       const fundKeep = 1.0 - 0.91 * ch.overblowBlend;
       const vCombined =
         vJet1 * fundKeep +
         vMode2 * (overblowGust * 1.45 + mode2Weight * (1.0 - 0.78 * ch.overblowBlend));
 
       // Round, hollow flute saturation at low/mid open (2.35) -> solid, singing brass saturation at full open (4.35)
-      const driveSlope = 2.35 + 2.00 * Math.pow(highBloom, 1.10) + 0.40 * overblowGust;
+      const driveSlope = 2.35 + 2.00 * hb110 + 0.40 * overblowGust;
       const y0Jitter =
         ch.y0 * (0.08 + 0.92 * highBloom) +
         turbAmt * (0.018 * grazingInstability * eddy + 0.015 * pClamped * boilCh);
@@ -897,7 +927,6 @@ export class WhistleSynthCore {
           ((0.18 * grazingInstability + 0.028 * pClamped) * eddy +
             0.024 * pClamped * boilCh);
 
-      const slopeComp = 1.18 - 0.16 * highBloom;
       const jetAmp =
         0.064 *
         slopeComp *
@@ -905,7 +934,7 @@ export class WhistleSynthCore {
         onsetEnv *
         flutterAm *
         sputterMod *
-        (0.98 + 0.26 * Math.pow(pClamped, 0.75));
+        (0.98 + 0.26 * pClampedPow075);
 
       const jetDrive = jetAmp * jetSwitch + syncSteamTurb;
 
@@ -919,12 +948,12 @@ export class WhistleSynthCore {
       const waveJit = (ch.lpState * 2.0 + jetDrive * 2.3) * puffShimmer;
       const softPuffRaw = 0.5 * (waveJit + Math.sqrt(waveJit * waveJit + 0.24));
       ch.puffMean += (softPuffRaw - ch.puffMean) * this.aPuffDc;
-      const softPuffAc = (softPuffRaw - ch.puffMean) * (0.03 + 0.88 * Math.pow(highBloom, 1.15));
+      const softPuffAc = (softPuffRaw - ch.puffMean) * (0.03 + 0.88 * hb115);
       const puffWeight = i === 4 ? 0.56 : i === 3 ? 0.34 : 0.24;
 
       const m2RadGain = i === 0 ? 1.48 : i === 1 ? 1.52 : i === 3 ? 0.56 : 0.24;
       const mode2MouthRad =
-        -vMode2 * (m2RadGain * Math.pow(highBloom, 1.08) * mode2Flutter) * (1.0 - 0.72 * ch.overblowBlend);
+        -vMode2 * (m2RadGain * hb108 * mode2Flutter) * (1.0 - 0.72 * ch.overblowBlend);
 
       const mouthFlowRaw =
         0.96 * ch.lpState +
@@ -934,16 +963,16 @@ export class WhistleSynthCore {
 
       const fReport = fMod * (1.0 + 1.984 * ch.overblowBlend);
       const fcShear = clamp(
-        fReport * (1.28 + 3.25 * Math.pow(highBloom, 1.12)),
+        fReport * (1.28 + 3.25 * hb112),
         460.0,
         4350.0
       );
-      const aShear = Math.exp((-2.0 * Math.PI * fcShear) / fs);
+      const aShear = Math.exp(this.negTwoPiOverFs * fcShear);
       ch.radShearLp1 = flushDenormal(aShear * ch.radShearLp1 + (1.0 - aShear) * mouthFlowRaw);
       ch.radShearLp2 = flushDenormal(aShear * ch.radShearLp2 + (1.0 - aShear) * ch.radShearLp1);
       const mouthFlow = ch.radShearLp2;
 
-      const radNorm = (520.0 / Math.max(360.0, fReport)) * (fs / 96000.0);
+      const radNorm = (520.0 / Math.max(360.0, fReport)) * this.radFsScale;
       const mouthRad = (mouthFlow - ch.prevMouthFlow) * radNorm;
       ch.prevMouthFlow = flushDenormal(mouthFlow);
 
@@ -967,7 +996,7 @@ export class WhistleSynthCore {
         (0.35 + 0.65 * turbAmt) *
         sputterMod *
         onsetEnv *
-        (0.004 + 0.185 * Math.pow(highBloom, 1.20)) *
+        (0.004 + 0.185 * hb120) *
         shellRes;
 
       const breathPhaseMod = 0.40 + 0.60 * clamp(phaseGate * 0.60, 0.0, 1.45);
@@ -996,7 +1025,7 @@ export class WhistleSynthCore {
       // Preserve rich singing fundamental bell body (0.62 at full open, up from 0.36!) alongside high-Mach brass radiation
       const chOutRaw =
         ((1.44 - 0.82 * highBloom) * mouthFlow +
-          (0.10 + 4.85 * Math.pow(highBloom, 1.10)) * mouthRad +
+          (0.10 + 4.85 * hb110) * mouthRad +
           mouthSteamBreath * (1.0 - 0.58 * highBloom) +
           brassSteamBrilliance * 1.35) *
         ch.gain *
@@ -1148,6 +1177,7 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
       super();
       const initCfg = options?.processorOptions?.config ?? null;
       this.core = new WhistleSynthCore(sampleRate, initCfg);
+      this.telemetryEnabled = initCfg?.telemetryEnabled !== false;
       this.framesSinceTelemetry = 0;
       this.procAvgMs = 0.0;
       this.procMaxMs = 0.0;
@@ -1157,6 +1187,9 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
         if (msg.type === 'lever') {
           this.core.setLever(msg.value);
         } else if (msg.type === 'config') {
+          if (msg.config?.telemetryEnabled !== undefined) {
+            this.telemetryEnabled = Boolean(msg.config.telemetryEnabled);
+          }
           this.core.applyConfig(msg.config);
         } else if (msg.type === 'reset') {
           this.core.resetStates();
@@ -1169,6 +1202,7 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
             type: 'diag',
             sleeping: this.core.sleeping,
             bypass: this.core.bypass,
+            oversample: this.core.oversample,
             avgMs: this.procAvgMs,
             maxMs: this.procMaxMs,
           });
@@ -1190,7 +1224,7 @@ if (typeof AudioWorkletProcessor !== 'undefined' && typeof registerProcessor ===
         if (dtMs > this.procMaxMs) this.procMaxMs = dtMs;
       }
 
-      if (!this.core.sleeping && !this.core.bypass) {
+      if (this.telemetryEnabled && !this.core.sleeping && !this.core.bypass) {
         this.framesSinceTelemetry += outL.length;
         if (this.framesSinceTelemetry >= 1536) {
           this.framesSinceTelemetry = 0;
